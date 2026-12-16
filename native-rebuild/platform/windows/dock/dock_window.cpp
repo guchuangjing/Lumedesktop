@@ -446,14 +446,15 @@ struct DockWindow::Impl {
         Anchor();
     }
     float Centered() const { return std::max(0.f, (overlayWidth - barWidth) / 2); }
-    float RestAnchor() const {
-        const float edge = std::max(0.f, overlayWidth - barWidth);
+    float RestAnchor(float width) const {
+        const float edge = std::max(0.f, overlayWidth - width);
         const float center = edge / 2;
         const float progress = std::clamp(look.positionOffset, 0, 50) / 50.f;
         if (look.positionMode == dock::PositionLeft) return center * progress;
         if (look.positionMode == dock::PositionRight) return edge - center * progress;
         return center;
     }
+    float RestAnchor() const { return RestAnchor(barWidth); }
     // The rest-layout position (bar-relative) shown at animated position q.
     float RestOf(float q) const {
         float restX = Padding;
@@ -1942,6 +1943,14 @@ RECT DockWindow::IconBounds(std::size_t index) const {
     auto& s = *impl_;
     if (index >= s.items.size() || s.layoutX.size() != s.items.size()) return {};
     return s.ScreenRect(s.IconRect(index));
+}
+RECT DockWindow::RestingIconBounds(std::size_t index) const {
+    const auto& s = *impl_;
+    if (index >= s.items.size()) return {};
+    auto slot = Slot(s.items, index, s.Spacing());
+    slot.x += s.RestAnchor(s.RestWidth());
+    slot.y += Headroom;
+    return s.ScreenRect(s.Physical(slot));
 }
 void DockWindow::RecordAppClick(std::size_t index, const std::string& program) {
     auto& s = *impl_;

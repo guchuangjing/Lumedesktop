@@ -363,6 +363,32 @@ void SummonEdgeScenario() {
     using lume::dock::Edge;
     using lume::platform::windows::DisplayMonitor;
     using lume::platform::windows::DockSummonEdge;
+    using lume::platform::windows::DockEdgeDismissal;
+    using Zone = DockEdgeDismissal::Zone;
+    const RECT bar{600, 997, 1300, 1072}, tray{1080, 902, 1320, 990};
+    Check(DockEdgeDismissal::OverTray({1310, 950}, bar, tray, Edge::Bottom) &&
+          DockEdgeDismissal::OverTray({1150, 994}, bar, tray, Edge::Bottom) &&
+          !DockEdgeDismissal::OverTray({1310, 994}, bar, tray, Edge::Bottom) &&
+          !DockEdgeDismissal::OverTray({900, 950}, bar, tray, Edge::Bottom) &&
+          !DockEdgeDismissal::OverTray({1150, 994}, bar, {}, Edge::Bottom),
+          "only the native tray and its shared gap with the Dock extend the hover area");
+    Check(DockEdgeDismissal::OverTray({-340, 105}, {-600, 0, -300, 100}, {-400, 110, -200, 220}, Edge::Top) &&
+          DockEdgeDismissal::OverTray({105, 200}, {0, 0, 100, 400}, {110, 100, 300, 300}, Edge::Left) &&
+          DockEdgeDismissal::OverTray({305, 200}, {310, 0, 400, 400}, {110, 100, 300, 300}, Edge::Right),
+          "the tray bridge follows the Dock edge and supports negative monitor coordinates");
+    DockEdgeDismissal leave;
+    Check(!leave.ShouldDismiss(Zone::Trigger, 0) && !leave.ShouldDismiss(Zone::Trigger, 800),
+          "a pointer approaching the Dock along the trigger stays raised");
+    Check(!leave.ShouldDismiss(Zone::Dock, 900) && !leave.ShouldDismiss(Zone::Outside, 1000) &&
+          !leave.ShouldDismiss(Zone::Outside, 1249) && !leave.ShouldDismiss(Zone::Dock, 1250) &&
+          !leave.ShouldDismiss(Zone::Dock, 2000), "returning to the Dock cancels a pending dismissal");
+    Check(!leave.ShouldDismiss(Zone::Outside, 2100) && !leave.ShouldDismiss(Zone::Interacting, 2400) &&
+          !leave.ShouldDismiss(Zone::Interacting, 3300), "dragging or using a popup holds the Dock open");
+    Check(!leave.ShouldDismiss(Zone::Trigger, 3400) && leave.ShouldDismiss(Zone::Trigger, 3650),
+          "leaving sideways along the bottom edge dismisses after the grace period");
+    DockEdgeDismissal missed;
+    Check(!missed.ShouldDismiss(Zone::Outside, 10) && missed.ShouldDismiss(Zone::Outside, 260),
+          "moving away without entering the Dock also dismisses without a click");
     const DisplayMonitor primary{L"DISPLAY1", {0, 0, 1440, 900}, {0, 0, 1440, 860}, true};
     const DisplayMonitor secondary{L"DISPLAY2", {-1440, -180, 0, 900}, {-1440, -180, 0, 860}, false};
     const std::vector<DisplayMonitor> monitors{primary, secondary};
@@ -662,9 +688,9 @@ void ShellMenuScenario() {
           "system menu unpins and saves the clicked target after the Dock item list refreshes");
     session.Shutdown();
 }
-void Scenario() {
+void Scenario(bool summonOnly = false) {
     Check(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)), "initialize COM");
-    ShellMenuScenario();
+    if (!summonOnly) ShellMenuScenario();
     {
         Files files;
         lume::dock::Preferences prefs;
@@ -691,6 +717,28 @@ void Scenario() {
         Check(helper && GetWindowThreadProcessId(helper, nullptr) == GetCurrentThreadId() &&
               nlohmann::json::parse(session.State()).value("summonHotkeyRegistered", false),
               "find the session helper with the registered summon hotkey");
+        const auto checkTriggers = [&](bool edge, bool shortcut, const char* reason) {
+            const auto state = nlohmann::json::parse(session.State());
+            Check(session.EdgeSummonActive() == edge &&
+                  state.value("summonHotkeyRegistered", !shortcut) == shortcut, reason);
+        };
+        checkTriggers(true, true, "bottom Dock listens for both mouse entry and its saved shortcut on restore");
+        session.HandlePage(PageCommand::DockSummonCaptureBegin);
+        checkTriggers(false, false, "capturing a shortcut pauses both triggers");
+        session.HandlePage(PageCommand::DockSummonCaptureEnd);
+        checkTriggers(true, true, "finishing capture restores both triggers");
+        session.SetGameIdle(true);
+        checkTriggers(false, true, "game idle suspends only automatic edge summons");
+        session.SetGameIdle(false);
+        checkTriggers(true, true, "leaving game idle re-arms the bottom edge");
+        session.HandlePage(PageCommand::DockEdgeTop);
+        checkTriggers(false, true, "shortcut mode does not add a new trigger on other edges");
+        session.HandlePage(PageCommand::DockEdgeBottom);
+        checkTriggers(true, true, "moving the Dock back to the bottom re-arms the edge");
+        session.HandlePage(PageCommand::DockSummonDisable);
+        checkTriggers(false, false, "turning off summon removes both triggers");
+        session.HandlePage(PageCommand::DockSummonEnable);
+        checkTriggers(true, true, "re-enabling summon restores both triggers");
         const HWND icons = session.Handle(), bar = Find(lume::window_ids::DockBarClass);
         Check(icons && bar, "find both Dock layers for the summon test");
         const auto topmost = [](HWND window) { return (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
@@ -711,6 +759,7 @@ void Scenario() {
         summon();
         Check(topmost(icons) && topmost(bar), "raise Dock before changing modes");
         const auto edgeState = changeSummonMode(PageCommand::DockSummonEdgeMode);
+        checkTriggers(true, false, "explicit edge-only mode still works without a shortcut");
         Check(edgeState.value("summonEnabled", false) && edgeState.value("summonMode", "") == "edge" &&
               !edgeState.value("summonHotkeyRegistered", true),
               "edge mode stays enabled with the old shortcut unregistered");
@@ -718,12 +767,18 @@ void Scenario() {
         summon();
         Check(!topmost(icons) && !topmost(bar), "a stale hotkey message cannot raise Dock in edge mode");
         const auto shortcutState = changeSummonMode(PageCommand::DockSummonShortcutMode);
+        checkTriggers(true, true, "bottom edge remains active when switching back to the shortcut");
         Check(shortcutState.value("summonMode", "") == "shortcut" && shortcutState.value("summonHotkeyRegistered", false) &&
               session.Snapshot().summonShortcutCode == prefs.summonShortcutCode,
               "switching back to shortcut mode re-registers the same custom shortcut");
         summon();
         Check(topmost(icons) && topmost(bar), "the restored shortcut raises Dock again");
         summon();
+        if (summonOnly) {
+            session.Shutdown();
+            CoUninitialize();
+            return;
+        }
         const auto items = lume::dock::DockItems(prefs.pinned, prefs.pinned, {},
             lume::platform::windows::dock_sources::PathKey);
         for (int i = 0; i < 10; ++i) {
@@ -1198,6 +1253,12 @@ int wmain(int argc, wchar_t** argv) {
         std::puts("PASS isolated acrylic launchpad drag diagnostics and unchanged pointer behavior");
         return 0;
     }
+    if (argc > 1 && wcscmp(argv[1], L"--summon-scenario") == 0) {
+        SummonEdgeScenario();
+        Scenario(true);
+        std::puts("PASS isolated Dock bottom edge and shortcut triggers");
+        return 0;
+    }
     if (argc > 1 && wcscmp(argv[1], L"--scenario") == 0) {
         StartupRecoveryScenario();
         SummonEdgeScenario(); Scenario(); PopupProbe(false); DragGhostProbe();
@@ -1212,7 +1273,9 @@ int wmain(int argc, wchar_t** argv) {
     const bool toggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-latency") == 0;
     const bool animationToggleOnly = argc > 1 && wcscmp(argv[1], L"--toggle-animation-latency") == 0;
     const bool recoveryOnly = argc > 1 && wcscmp(argv[1], L"--startup-recovery") == 0;
+    const bool summonOnly = argc > 1 && wcscmp(argv[1], L"--summon") == 0;
     auto command = std::wstring(L"\"") + executable + (animationToggleOnly ? L"\" --toggle-animation-latency-scenario" :
+        summonOnly ? L"\" --summon-scenario" :
         toggleOnly ? L"\" --toggle-latency-scenario" :
         recoveryOnly ? L"\" --startup-recovery-scenario" :
         diagnosticOnly ? L"\" --drag-diagnostics-scenario" : L"\" --scenario");

@@ -61,11 +61,16 @@ LPARAM At(HWND window, float x, float y) {
 // A point in the Dock's icon layer, from coordinates relative to the bar at rest.
 // While hovering, the point under the pointer stays on the same icon.
 RECT restBar{};
+// The whole Dock scales to fit the display. Its rendered height gives the
+// pixel scale of the horizontal bar independently of the window's DPI.
+float BarScale(const RECT& bar) {
+    return static_cast<float>(bar.bottom - bar.top) / DockWindow::BarHeight;
+}
 LPARAM DockAt(const DockWindow& dock, float x, float y) {
     RECT layer{};
     GetWindowRect(dock.Handle(), &layer);
     const RECT& bar = restBar;
-    const float scale = Scale(dock.Handle());
+    const float scale = BarScale(bar);
     return MAKELPARAM(static_cast<int>(std::lround(bar.left - layer.left + x * scale)),
                       static_cast<int>(std::lround(bar.top - layer.top + y * scale)));
 }
@@ -176,14 +181,14 @@ int OrganizerDragScenario() {
     std::cout << "organizer to Dock target and ordinary-icon pin route passed\n";
     return 0;
 }
-int IsolatedOrganizerDrag() {
-    const auto name = L"LumeOrganizerDockDrag-" + std::to_wstring(GetCurrentProcessId());
+int IsolatedDockTest(const wchar_t* scenario) {
+    const auto name = L"LumeDockTest-" + std::to_wstring(GetCurrentProcessId());
     HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    Check(desktop != nullptr, "create private organizer-to-Dock test desktop");
+    Check(desktop != nullptr, "create private Dock test desktop");
     if (!desktop) return 1;
     wchar_t executable[32768]{};
-    Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find drag fixture executable");
-    std::wstring command = std::wstring(L"\"") + executable + L"\" --organizer-drag-scenario";
+    Check(GetModuleFileNameW(nullptr, executable, 32768) != 0, "find Dock fixture executable");
+    std::wstring command = std::wstring(L"\"") + executable + L"\" " + scenario;
     std::wstring location = std::wstring(L"WinSta0\\") + name;
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.lpDesktop = location.data();
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -196,18 +201,18 @@ int IsolatedOrganizerDrag() {
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     const bool bounded = job && SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                                                        &limits, sizeof(limits));
-    Check(bounded, "bound the private drag fixture process");
+    Check(bounded, "bound the private Dock fixture process");
     const bool started = bounded && CreateProcessW(executable, command.data(), nullptr, nullptr, TRUE,
         CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child);
-    Check(started, "start organizer drag on its private desktop");
+    Check(started, "start Dock test on its private desktop");
     DWORD code = 1;
     if (started) {
         const bool assigned = AssignProcessToJobObject(job, child.hProcess) != FALSE;
-        Check(assigned, "assign organizer drag fixture lifetime");
+        Check(assigned, "assign Dock fixture lifetime");
         if (assigned) {
             ResumeThread(child.hThread);
             const bool finished = WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0;
-            Check(finished, "private organizer drag fixture completes in time");
+            Check(finished, "private Dock fixture completes in time");
             if (finished) GetExitCodeProcess(child.hProcess, &code);
         }
         CloseHandle(child.hThread); CloseHandle(child.hProcess);
@@ -309,9 +314,12 @@ void SystemItemDrops() {
 }
 }  // namespace
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedOrganizerDrag();
+    if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-only") return IsolatedDockTest(L"--organizer-drag-scenario");
     if (argc == 2 && std::string_view(argv[1]) == "--organizer-drag-scenario") return OrganizerDragScenario();
-    const bool hoverOnly = argc == 2 && std::string_view(argv[1]) == "--hover-only";
+    // Real cursor messages and unrelated desktop restacks can interrupt a
+    // synthetic hover between the move and the settled-frame assertions.
+    if (argc == 2 && std::string_view(argv[1]) == "--hover-only") return IsolatedDockTest(L"--hover-scenario");
+    const bool hoverOnly = argc == 2 && std::string_view(argv[1]) == "--hover-scenario";
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     {   // The Recycle Bin shortcut accepts dropped files; other shortcuts do not.
@@ -361,7 +369,7 @@ int main(int argc, char** argv) {
     GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &monitor);
     const RECT bounds = dock.ScreenBounds();
     restBar = bounds;
-    const int margin = MulDiv(static_cast<int>(DockWindow::BottomMargin), static_cast<int>(GetDpiForWindow(dock.Handle())), 96);
+    const int margin = static_cast<int>(std::lround(DockWindow::BottomMargin * BarScale(bounds)));
     Check(std::abs(bounds.bottom - (monitor.rcWork.bottom - margin)) <= 1, "bar sits just above the work area bottom");
     Check(std::abs((bounds.left + bounds.right) / 2 - (monitor.rcWork.left + monitor.rcWork.right) / 2) <= 1, "bar is centred");
     Check(!(GetWindowLongPtrW(dock.Handle(), GWL_EXSTYLE) & WS_EX_TOPMOST), "dock is not topmost");
@@ -390,8 +398,12 @@ int main(int argc, char** argv) {
     SendMessageW(dock.BarHandle(), WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&implicit));
     Check((implicit.flags & SWP_NOZORDER) != 0, "glass bar rejects implicit z-order changes");
     // Hover magnifies the icon under the pointer more than its neighbours.
+    const RECT popupAnchor = dock.RestingIconBounds(2);
     SendMessageW(dock.Handle(), WM_MOUSEMOVE, 0, DockAt(dock, third.x + third.width / 2, 40));
     Pump(500);
+    const RECT hoverAnchor = dock.RestingIconBounds(2);
+    Check(!IsRectEmpty(&popupAnchor) && EqualRect(&popupAnchor, &hoverAnchor),
+          "popup position stays fixed while the Dock icon grows");
     Check(dock.ScaleOf(2) > 1.3f && dock.ScaleOf(2) > dock.ScaleOf(3) && dock.ScaleOf(3) > dock.ScaleOf(5) - .01f,
           "hover magnifies the pointed icon most");
     Pump(400);
@@ -484,17 +496,19 @@ int main(int argc, char** argv) {
     appearance.bottomOffset = 80; appearance.iconSpacing = 24;
     Check(dock.Show(items, appearance), "custom position and spacing apply");Pump(800);
     const RECT custom = dock.ScreenBounds(), customIcon = dock.IconBounds(2), nextCustomIcon = dock.IconBounds(3);
-    const int effectiveDpi = static_cast<int>(GetDpiForWindow(dock.Handle()));
+    // Additional edge offset is in monitor DIPs, icon pitch is in Dock units.
+    const int monitorDpi = static_cast<int>(GetDpiForWindow(dock.Handle()));
+    const float customScale = BarScale(custom);
     const auto centreX = [](const RECT& rect) { return (rect.left + rect.right) / 2; };
     Check(centreX(custom) < centreX(bounds) && std::abs(custom.left - monitor.rcWork.left) <= 2 &&
-          std::abs(custom.bottom - (bounds.bottom - MulDiv(80, effectiveDpi, 96))) <= 2,
+          std::abs(custom.bottom - (bounds.bottom - MulDiv(80, monitorDpi, 96))) <= 2,
           "the Dock moves up and aligns to the left");
-    Check(std::abs((nextCustomIcon.left - customIcon.left) - MulDiv(82, effectiveDpi, 96)) <= 2,
+    Check(std::abs((nextCustomIcon.left - customIcon.left) - std::lround(82 * customScale)) <= 2,
           "actual resting icon pitch follows the selected spacing");
     SendMessageW(dock.Handle(), WM_LBUTTONDOWN, MK_LBUTTON, IconAt(dock, 2));
     SendMessageW(dock.Handle(), WM_LBUTTONUP, 0, IconAt(dock, 2));
     Check(activated == 2, "custom-position icon remains clickable");
-    Check(drag(2, MulDiv(190, effectiveDpi, 96)) == std::tuple<std::size_t, std::size_t, std::size_t>{2, 2, 0},
+    Check(drag(2, static_cast<int>(std::lround(190 * customScale))) == std::tuple<std::size_t, std::size_t, std::size_t>{2, 2, 0},
           "drag reordering uses the custom icon spacing");
     const int centeredBarLeft = monitor.rcWork.left +
         ((monitor.rcWork.right - monitor.rcWork.left) - (custom.right - custom.left)) / 2;

@@ -81,6 +81,10 @@ int main() {
     if(!isolated.Initialize(local)){Check(false,"isolate user data and registry before any production path is cached");return 1;}
     const auto path=(root/L"calendar-preferences.json").u8string();
     platform::windows::LocalSettingsFileStore files;
+    // Force the existing per-user profile path. An empty profile would select
+    // the program's Data directory, outside this test's isolated folder.
+    std::filesystem::create_directories(local/L"LumeCustom");
+    Check(files.Write((local/L"LumeCustom"/L"ui-preferences.json").u8string(), "{}"),"seed isolated custom profile");
     const auto instance=GetModuleHandleW(nullptr);
     int notifications=0,settingsOpened=0;
     {
@@ -211,8 +215,8 @@ int main() {
         session.HandlePage(P::CalendarEnable,nullptr);session.Shutdown();
         Check(weatherRequests==std::vector<bool>({true,false,true,false,true,false}),"shutdown releases island weather");
     }
-    Check(platform::windows::GetCalendarPreferencesPath()==(local/L"Lume"/L"calendar-preferences.json").u8string(),"calendar path isolated from unchanged clock path");
-    Check(platform::windows::GetUiPreferencesPath()==(local/L"Lume"/L"ui-preferences.json").u8string(),"clock filename unchanged");
+    Check(platform::windows::GetCalendarPreferencesPath()==(local/L"LumeCustom"/L"calendar-preferences.json").u8string(),"calendar path isolated from unchanged clock path");
+    Check(platform::windows::GetUiPreferencesPath()==(local/L"LumeCustom"/L"ui-preferences.json").u8string(),"clock filename unchanged");
     std::cout<<"calendar_session_test artifacts="<<root.u8string()<<" result="<<(passed?"passed":"failed")<<'\n';
     return passed?0:1;
 }

@@ -399,11 +399,53 @@ com_ptr<IUIAutomationInvokePattern> Win11Chevron(HWND tray) {
     }
     return nullptr;
 }
-bool VisibleTrayWindow(HWND window) {
+bool ExplorerOverflow(HWND window) {
+    if (!window) return false;
+    wchar_t name[64]{};
+    if (!GetClassNameW(window,name,64) || (wcscmp(name,L"TopLevelWindowForOverflowXamlIsland") &&
+        wcscmp(name,L"NotifyIconOverflowWindow"))) return false;
+    DWORD shellPid=0, ownerPid=0;
+    GetWindowThreadProcessId(GetShellWindow(),&shellPid);
+    GetWindowThreadProcessId(window,&ownerPid);
+    return shellPid && shellPid==ownerPid;
+}
+// Windows 11 reuses a hidden XAML window and shows it at its taskbar
+// position before Invoke returns. Keep just that window transparent until
+// both the host and its independently animated XAML content are in place.
+class TrayReveal {
+public:
+    TrayReveal() {
+        const HWND window = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+        if (!ExplorerOverflow(window) || IsWindowVisible(window)) return;
+        const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if (!style || (style & WS_EX_LAYERED)) return;
+        if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED)) return;
+        window_ = window;
+        if (!SetLayeredWindowAttributes(window_, 0, 0, LWA_ALPHA)) Restore();
+    }
+    TrayReveal(const TrayReveal&) = delete;
+    TrayReveal& operator=(const TrayReveal&) = delete;
+    ~TrayReveal() { Restore(); }
+    HWND Window() const { return window_; }
+    void Restore() {
+        if (!window_) return;
+        if (ExplorerOverflow(window_)) {
+            const auto style = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+            if (style & WS_EX_LAYERED) {
+                SetLayeredWindowAttributes(window_, 0, 255, LWA_ALPHA);
+                SetWindowLongPtrW(window_, GWL_EXSTYLE, style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+            }
+        }
+        window_ = nullptr;
+    }
+private:
+    HWND window_ = nullptr;
+};
+bool VisibleTrayWindow(HWND window, HWND pending = nullptr) {
     if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
     DWORD cloaked=0;
     if (SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) return false;
-    if (GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_LAYERED) {
+    if (window != pending && (GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_LAYERED)) {
         COLORREF key=0;BYTE alpha=255;DWORD flags=0;
         if (GetLayeredWindowAttributes(window,&key,&alpha,&flags) && (flags&LWA_ALPHA) && !alpha) return false;
     }
@@ -412,9 +454,9 @@ bool VisibleTrayWindow(HWND window) {
         IntersectRect(&intersection,&bounds,&monitor.rcMonitor) &&
         intersection.right-intersection.left>8 && intersection.bottom-intersection.top>8;
 }
-HWND VisibleOverflow() {
+HWND VisibleOverflow(HWND pending = nullptr) {
     for (const auto* name : {L"TopLevelWindowForOverflowXamlIsland",L"NotifyIconOverflowWindow"}) {
-        const auto window=FindWindowW(name,nullptr);if(VisibleTrayWindow(window))return window;
+        const auto window=FindWindowW(name,nullptr);if(VisibleTrayWindow(window, pending))return window;
     }
     return nullptr;
 }
@@ -531,47 +573,140 @@ bool SetBrightness(const std::wstring& display, int percent) {
         }
     return false;
 }
-bool OpenTrayOverflow(POINT anchor, TrayPlacement placement) {
-    const auto started=GetTickCount64();
-    const auto finish=[started](bool ok,const char* stage){diag::Log("control-center-tray",std::string(stage)+(ok?" success":" failed")+" elapsed-ms="+std::to_string(GetTickCount64()-started));return ok;};
-    const HWND tray=FindWindowW(L"Shell_TrayWnd",nullptr);
-    if(!tray)return finish(false,"taskbar-missing");
-    HWND overflow=VisibleOverflow();
-    bool invoked=false;
-    if(!overflow){
-        if(const HWND chevron=Win10Chevron())
-            invoked=SendMessageTimeoutW(chevron,BM_CLICK,0,0,SMTO_ABORTIFHUNG,500,nullptr)!=0;
-        else {
-            const HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
-            if(SUCCEEDED(apartment)||apartment==RPC_E_CHANGED_MODE){
-                {
-                    const auto invoke=Win11Chevron(tray);
-                    invoked=invoke&&SUCCEEDED(invoke->Invoke());
-                }
-                if(SUCCEEDED(apartment))CoUninitialize();
-            }
-        }
-        // Explorer may have finished opening during Invoke; do not sleep first.
-        if(invoked){
-            const auto deadline=GetTickCount64()+1200;
-            while(!(overflow=VisibleOverflow())&&GetTickCount64()<deadline)Sleep(12);
-        }
-    }
-    if(!overflow)return finish(false,invoked?"tray-open-unconfirmed":"overflow-button-unavailable");
+bool TrayOverflowBounds(HWND window, RECT& bounds) {
+    return ExplorerOverflow(window) && VisibleTrayWindow(window) && GetWindowRect(window,&bounds);
+}
+void DismissTrayOverflow(HWND window, HWND previous) {
     RECT bounds{};
-    if(!GetWindowRect(overflow, &bounds))return finish(false,"overflow-bounds");
-    const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    if (!TrayOverflowBounds(window,bounds)) return;
+    // Explorer dismisses the flyout on deactivation. Do not steal focus back
+    // if the user has already activated a different application.
+    if (GetForegroundWindow()==window && previous && previous!=window &&
+        IsWindowVisible(previous) && !IsIconic(previous)) SetForegroundWindow(previous);
+    if (TrayOverflowBounds(window,bounds)) {
+        PostMessageW(window,WM_KEYDOWN,VK_ESCAPE,0x00010001);
+        PostMessageW(window,WM_KEYUP,VK_ESCAPE,0xc0010001);
+        // Explorer can keep its XAML surface visible for another half-second
+        // after deactivation. Hide only this opening's verified surface after
+        // queuing native dismissal, without changing global animation settings.
+        ShowWindowAsync(window,SW_HIDE);
+    }
+}
+void TrayOpening::OnShow(HWND window) const {
+    if (invoking_.load()) Position(window, true);
+}
+
+bool TrayOpening::PendingBounds(RECT& bounds) const {
+    const HWND window = pending_.load();
+    return ExplorerOverflow(window) && VisibleTrayWindow(window, window) && GetWindowRect(window, &bounds);
+}
+
+bool TrayOpening::Position(HWND window, bool asynchronous) const {
+    RECT bounds{};
+    if (!ExplorerOverflow(window) || !IsWindowVisible(window) || !GetWindowRect(window, &bounds) ||
+        IsRectEmpty(&bounds)) return false;
     MONITORINFO monitor{sizeof(monitor)};
-    if(width<=0||height<=0||!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor))return finish(false,"overflow-monitor");
+    if (!GetMonitorInfoW(MonitorFromPoint(anchor_, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
     const auto& work = monitor.rcMonitor;
-    const int desiredLeft = placement == TrayPlacement::Left ? anchor.x - width :
-        placement == TrayPlacement::Right ? anchor.x : anchor.x - width / 2;
-    const int desiredTop = placement == TrayPlacement::Above ? anchor.y - height :
-        placement == TrayPlacement::Below ? anchor.y : anchor.y - height / 2;
-    const int left = std::clamp(desiredLeft, static_cast<int>(work.left), std::max(static_cast<int>(work.left),static_cast<int>(work.right) - width));
-    const int top = std::clamp(desiredTop,static_cast<int>(work.top),std::max(static_cast<int>(work.top),static_cast<int>(work.bottom)-height));
-    if(!SetWindowPos(overflow, HWND_TOPMOST, left, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE))return finish(false,"overflow-position");
-    SetForegroundWindow(overflow);
-    return finish(VisibleTrayWindow(overflow),"overflow-visible");
+    const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    // Explorer rounds the outer shadow by a pixel on alternate DPI changes.
+    // Keep the same origin for the content without resizing Explorer's host.
+    const LONG desiredLeft = placement_ == TrayPlacement::Left ? anchor_.x - width / 2 * 2 :
+        placement_ == TrayPlacement::Right ? anchor_.x : anchor_.x - width / 2;
+    const LONG desiredTop = placement_ == TrayPlacement::Above ? anchor_.y - height / 2 * 2 :
+        placement_ == TrayPlacement::Below ? anchor_.y : anchor_.y - height / 2;
+    const LONG left = std::clamp(desiredLeft, work.left, std::max(work.left, work.right - width));
+    const LONG top = std::clamp(desiredTop, work.top, std::max(work.top, work.bottom - height));
+    if (bounds.left == left && bounds.top == top && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
+    const UINT flags = SWP_NOSIZE | SWP_NOACTIVATE | (asynchronous ? SWP_ASYNCWINDOWPOS : 0);
+    return SetWindowPos(window, HWND_TOPMOST, left, top, 0, 0, flags) != FALSE;
+}
+
+HWND TrayOpening::Open() {
+    const auto started = GetTickCount64();
+    const auto finish = [started](HWND opened, const char* stage) {
+        diag::Log("control-center-tray", std::string(stage) + (opened ? " success" : " skipped") +
+                  " elapsed-ms=" + std::to_string(GetTickCount64() - started));
+        return opened;
+    };
+    const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray) return finish(nullptr, "taskbar-missing");
+    if (VisibleOverflow()) return finish(nullptr, "already-visible");
+    const auto open = [&](auto invoke) -> HWND {
+        // The lookup can take longer than opening the popup. Don't claim an
+        // independently opened tray or arm the show handler during lookup.
+        if (cancelled_) return finish(nullptr, "opening-cancelled");
+        if (VisibleOverflow()) return finish(nullptr, "already-visible");
+        const HWND previous = GetForegroundWindow();
+        TrayReveal reveal;
+        invoking_ = true;
+        const bool invoked = invoke();
+        HWND overflow = nullptr;
+        if (invoked) {
+            const auto deadline = GetTickCount64() + 1200;
+            while (!(overflow = VisibleOverflow(reveal.Window())) && GetTickCount64() < deadline) Sleep(1);
+        }
+        invoking_ = false;
+        if (!overflow) return finish(nullptr, invoked ? "tray-open-unconfirmed" : "overflow-button-unavailable");
+        // Verify the final size and placement before releasing the UIA
+        // provider. Its teardown can otherwise expose several misplaced frames.
+        bool positioned = Position(overflow, false);
+        if (positioned && overflow == reveal.Window()) {
+            // The last few pixels of the XAML slide are still visible at
+            // 220 ms. Allow a short margin and one final compositor frame.
+            constexpr ULONGLONG slideMs = 260;
+            pending_ = overflow;
+            BOOL animate = TRUE;
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+            if (animate) {
+                const auto deadline = GetTickCount64() + slideMs;
+                while (!cancelled_ && IsWindowVisible(overflow) && GetTickCount64() < deadline) Sleep(10);
+            }
+            if (!cancelled_ && IsWindowVisible(overflow)) {
+                positioned = Position(overflow, false);
+                DwmFlush();
+            }
+            // The pointer left during opening. Keep the surface masked until
+            // the Dock cancels or the pointer returns during its leave grace.
+            // Bound the wait in case the Dock stops polling.
+            if (deferReveal_) {
+                const auto limit = GetTickCount64() + 400;
+                while (deferReveal_ && !cancelled_ && IsWindowVisible(overflow) && GetTickCount64() < limit)
+                    Sleep(10);
+                if (deferReveal_) Cancel();
+            }
+            pending_ = nullptr;
+            if (!ExplorerOverflow(overflow) || !IsWindowVisible(overflow)) return finish(nullptr, "dismissed");
+        }
+        if (cancelled_) {
+            // Hide before restoring opacity so a rapid second click cannot flash
+            // a delayed result. Only the worker ever waits on Explorer.
+            if (ExplorerOverflow(overflow) && IsWindowVisible(overflow)) {
+                if (GetForegroundWindow() == overflow && previous && IsWindowVisible(previous) &&
+                    !IsIconic(previous)) SetForegroundWindow(previous);
+                ShowWindow(overflow, SW_HIDE);
+            }
+            return finish(nullptr, "opening-cancelled");
+        }
+        reveal.Restore();
+        if (!positioned) {
+            RECT bounds{};
+            return finish(TrayOverflowBounds(overflow, bounds) ? overflow : nullptr, "overflow-position-fallback");
+        }
+        if (IsWindowVisible(overflow)) SetForegroundWindow(overflow);
+        return finish(VisibleTrayWindow(overflow) ? overflow : nullptr, "overflow-visible");
+    };
+    if (const HWND chevron = Win10Chevron()) {
+        return open([&] { return SendMessageTimeoutW(chevron, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr) != 0; });
+    }
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return finish(nullptr, "tray-com-unavailable");
+    HWND result = nullptr;
+    {
+        const auto invoke = Win11Chevron(tray);
+        result = invoke ? open([&] { return SUCCEEDED(invoke->Invoke()); }) : finish(nullptr, "overflow-button-unavailable");
+    }
+    if (SUCCEEDED(apartment)) CoUninitialize();
+    return result;
 }
 }  // namespace lume::platform::windows::control_center

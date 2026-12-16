@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <atomic>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,6 +45,28 @@ bool SetMute(bool muted);
 bool SetOutput(const std::wstring& id);
 bool SetBrightness(const std::wstring& display, int percent);
 enum class TrayPlacement { Above, Below, Left, Right };
-// Opens the native notification overflow next to an anchor in screen pixels.
-bool OpenTrayOverflow(POINT anchor, TrayPlacement placement = TrayPlacement::Below);
+// Open runs on a worker. The Dock can position Explorer's flyout as soon
+// as its show notification arrives, even if UI Automation hasn't returned.
+class TrayOpening {
+public:
+    TrayOpening(POINT anchor, TrayPlacement placement) : anchor_(anchor), placement_(placement) {}
+    HWND Open();
+    void OnShow(HWND window) const;
+    void Cancel() { cancelled_ = true; }
+    void DeferReveal(bool defer) { deferReveal_ = defer; }
+    bool PendingBounds(RECT& bounds) const;
+private:
+    bool Position(HWND window, bool asynchronous) const;
+    POINT anchor_;
+    TrayPlacement placement_;
+    std::atomic_bool invoking_{false};
+    std::atomic_bool cancelled_{false};
+    std::atomic_bool deferReveal_{false};
+    std::atomic<HWND> pending_{nullptr};
+};
+inline HWND OpenTrayOverflow(POINT anchor, TrayPlacement placement = TrayPlacement::Below) {
+    return TrayOpening(anchor, placement).Open();
+}
+bool TrayOverflowBounds(HWND window, RECT& bounds);
+void DismissTrayOverflow(HWND window, HWND previous);
 }  // namespace lume::platform::windows::control_center

@@ -1,4 +1,5 @@
 #include "platform/windows/local_settings_file_store.h"
+#include "platform/windows/custom_profile.h"
 #include "platform/windows/user_data_files.h"
 
 #include <windows.h>
@@ -70,7 +71,7 @@ namespace {
 namespace fs = std::filesystem;
 bool Writable(const std::filesystem::path& folder);
 // The active and requested paths must survive a move of the settings file.
-constexpr wchar_t DataKey[] = L"Software\\Lume";
+constexpr auto DataKey = custom_profile::RegistryKey;
 constexpr wchar_t DataValue[] = L"DataDirectory";
 constexpr wchar_t PendingValue[] = L"PendingDataDirectory";
 constexpr wchar_t AccountValue[] = L"AccountDirectory";
@@ -104,7 +105,7 @@ std::filesystem::path LegacyDataRoot() {
     wchar_t value[32768]{};
     const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", value, static_cast<DWORD>(std::size(value)));
     if (!length || length >= std::size(value)) return {};
-    return std::filesystem::path(value) / L"Lume";
+    return std::filesystem::path(value) / custom_profile::Name;
 }
 fs::path InitialRoot(const fs::path& program, const fs::path& configured, bool startup) {
     const auto legacy = LegacyDataRoot();

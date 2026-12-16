@@ -1,6 +1,7 @@
 #pragma once
 #include "core/dock/dock_model.h"
 #include "platform/windows/display_monitors.h"
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <vector>
@@ -54,5 +55,42 @@ private:
     }
 
     bool touching_ = true;
+};
+
+// One instance per mouse summon. The trigger is an approach path until
+// the pointer reaches the Dock, then leaving sideways counts as a departure.
+class DockEdgeDismissal {
+public:
+    enum class Zone { Trigger, Dock, Interacting, Outside };
+
+    // Only bridge the overlapping span of the two facing sides. The empty
+    // space at the corners of their bounding box still counts as outside.
+    static bool OverTray(POINT point, RECT bar, RECT tray, dock::Edge edge) {
+        if (IsRectEmpty(&tray) || IsRectEmpty(&bar)) return false;
+        if (PtInRect(&tray, point)) return true;
+        RECT gap{};
+        if (dock::Vertical(edge)) {
+            gap = {edge == dock::Edge::Left ? bar.right : tray.right, (std::max)(bar.top, tray.top),
+                   edge == dock::Edge::Left ? tray.left : bar.left, (std::min)(bar.bottom, tray.bottom)};
+        } else {
+            gap = {(std::max)(bar.left, tray.left), edge == dock::Edge::Bottom ? tray.bottom : bar.bottom,
+                   (std::min)(bar.right, tray.right), edge == dock::Edge::Bottom ? bar.top : tray.top};
+        }
+        return PtInRect(&gap, point) != FALSE;
+    }
+
+    bool ShouldDismiss(Zone zone, ULONGLONG now) {
+        if (zone == Zone::Dock) reachedDock_ = true;
+        if (zone == Zone::Dock || zone == Zone::Interacting || (zone == Zone::Trigger && !reachedDock_)) {
+            dismissAt_ = 0;
+            return false;
+        }
+        if (!dismissAt_) dismissAt_ = now + 250;
+        return now >= dismissAt_;
+    }
+
+private:
+    bool reachedDock_ = false;
+    ULONGLONG dismissAt_ = 0;
 };
 }  // namespace lume::platform::windows

@@ -137,6 +137,8 @@ public:
     float GapOpen() const;
     // Testing: an icon's current on-screen rectangle (animated).
     RECT IconBounds(std::size_t index) const;
+    // Popup anchors must not follow hover magnification or spring offsets.
+    RECT RestingIconBounds(std::size_t index) const;
     void RecordAppClick(std::size_t index, const std::string& program);
     // Testing: the dragged icon is outside the Dock and would be removed on release.
     bool Removing() const;
