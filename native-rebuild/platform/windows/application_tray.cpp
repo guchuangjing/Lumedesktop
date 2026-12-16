@@ -1,4 +1,5 @@
 #include "platform/windows/application_tray.h"
+#include "platform/windows/custom_profile.h"
 #include "platform/windows/lume_window_ids.h"
 #include "platform/windows/widget_ui/LumeWidgetMenu.h"
 #include "platform/windows/lume_resource.h"
@@ -23,7 +24,7 @@ bool ApplicationTray::AddIcon() {
     icon.cbSize = sizeof(icon); icon.hWnd = window_; icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; icon.uCallbackMessage = kTrayMessage;
     icon.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_LUME_APP));
-    lstrcpynW(icon.szTip, L"Lume", static_cast<int>(sizeof(icon.szTip)/sizeof(wchar_t)));
+    lstrcpynW(icon.szTip, custom_profile::DisplayName, static_cast<int>(sizeof(icon.szTip)/sizeof(wchar_t)));
     return Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
 }
 bool ApplicationTray::ShowDiagnosticNotice(bool english) {

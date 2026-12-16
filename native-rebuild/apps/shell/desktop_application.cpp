@@ -1,4 +1,6 @@
 #include "apps/shell/desktop_application.h"
+#include "platform/windows/custom_profile.h"
+#include "platform/windows/application_settings/application_settings_ports.h"
 #include "platform/windows/folia_runtime_download.h"
 #include "apps/shell/desktop_service_lifecycle.h"
 #include "platform/windows/text_util.h"
@@ -1586,7 +1588,7 @@ bool DesktopApplication::ManagerReady()const{return state_->ready&&state_->windo
 int RunDesktopApplication(HINSTANCE instance){
     const auto launch=lume::platform::windows::CurrentShellLaunch();
     if(launch.kind==lume::platform::windows::ShellLaunchKind::Invalid)return 2;
-    HANDLE singleton=CreateMutexW(nullptr,TRUE,L"Local\\LumeNativeShell1021");
+    HANDLE singleton=CreateMutexW(nullptr,TRUE,lume::custom_profile::ShellMutex);
     if(!singleton)return 1;
     if(GetLastError()==ERROR_ALREADY_EXISTS){
         HWND existing=FindWindowW(lume::window_ids::TrayClass,nullptr);
@@ -1627,6 +1629,19 @@ int RunDesktopApplication(HINSTANCE instance){
     options.minimizeVisible=false;
     options.initialLoginCallback=launch.callback;
     options.applicationSettings.preferencesPath=lume::platform::windows::GetApplicationSettingsPath();
+    // The installed edition owns lume://login. Never replace its browser callback.
+    options.accountOptions.ensureLoginProtocol=[] { return false; };
+    // A development build should only start at logon after an explicit opt-in.
+    const auto settings=lume::platform::windows::CreateApplicationSettingsFile(options.applicationSettings.preferencesPath);
+    if(settings->Read().status==lume::application_settings::ReadStatus::Missing) {
+        lume::application_settings::Preferences defaults;
+        defaults.autostart=false;
+        defaults.updateReminders=false;
+        if(!settings->WriteAtomically(lume::application_settings::EncodePreferences(defaults))) {
+            lume::platform::windows::diag::Log("app","Cannot initialize the custom profile");
+            ReleaseMutex(singleton);CloseHandle(singleton);return 1;
+        }
+    }
     // The settings page only displays these; resolved here so the session stays
     // free of platform dependencies.
     options.applicationSettings.dataDirectory=lume::platform::windows::GetUserDataRootPath();

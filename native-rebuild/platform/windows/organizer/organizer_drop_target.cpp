@@ -1,4 +1,5 @@
 #include "platform/windows/organizer/organizer_drop_target.h"
+#include "platform/windows/custom_profile.h"
 #include "platform/windows/lume_window_ids.h"
 #include <ole2.h>
 #include <shellapi.h>
@@ -559,7 +560,7 @@ std::wstring ShellShortcutFolder() {
     PWSTR local = nullptr;
     const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
     struct FreeFolder { PWSTR value; ~FreeFolder() { CoTaskMemFree(value); } } freeFolder{local};
-    return SUCCEEDED(result) && local ? std::wstring(local) + L"\\Lume\\shell-items" : std::wstring{};
+    return SUCCEEDED(result) && local ? std::wstring(local) + L"\\" + custom_profile::Name + L"\\shell-items" : std::wstring{};
 }
 
 bool ShellShortcut::Resolve(const std::wstring& parsingName) {

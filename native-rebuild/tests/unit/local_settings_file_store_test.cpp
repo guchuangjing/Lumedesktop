@@ -37,10 +37,10 @@ struct IsolatedProfile {
         ResetChoice();
     }
     void ResetChoice() const {
-        const auto status = RegDeleteTreeW(software, L"Lume");
+        const auto status = RegDeleteTreeW(software, L"LumeCustom");
         Expect(status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND, "reset only the isolated selection");
         HKEY lumeKey = nullptr;
-        Expect(RegCreateKeyExW(software, L"Lume", 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr,
+        Expect(RegCreateKeyExW(software, L"LumeCustom", 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr,
                                &lumeKey, nullptr) == ERROR_SUCCESS, "prepare volatile path settings");
         RegCloseKey(lumeKey);
     }
@@ -55,7 +55,7 @@ struct IsolatedProfile {
 };
 
 void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files, const IsolatedProfile& profile) {
-    const auto program = root / "program", legacy = root / "appdata" / "Lume";
+    const auto program = root / "program", legacy = root / "appdata" / "LumeCustom";
     const auto target = root / L"新位置", staging = root / L"新位置.moving";
     const auto write = [&](const fs::path& path, const std::string& value) {
         fs::create_directories(path.parent_path());
@@ -68,6 +68,23 @@ void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files
     std::string error, pending;
     const auto start = [&] { return ApplyPendingDataMoveFor(program.wstring(), error); };
     const auto choose = [&](const fs::path& path) { return SetDataDirectoryChoice(path.u8string(), pending); };
+    // The installed edition has a configured data root, account and a pending move.
+    const auto official = root / "official";
+    write(official / "Data" / "dock-preferences.json", "original");
+    write(root / "appdata" / "Lume" / "ui-preferences.json", "original");
+    HKEY key = nullptr;
+    Expect(RegCreateKeyExW(profile.software, L"Lume", 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE,
+                           nullptr, &key, nullptr) == ERROR_SUCCESS, "create isolated official registry key");
+    const auto seed = [&](const wchar_t* name, const fs::path& path) {
+        const auto bytes = static_cast<DWORD>((path.native().size() + 1) * sizeof(wchar_t));
+        Expect(RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(path.c_str()), bytes) == ERROR_SUCCESS,
+               "seed official registry setting");
+    };
+    seed(L"DataDirectory", official / "Data");
+    seed(L"PendingDataDirectory", official / "Pending");
+    seed(L"AccountDirectory", official / "Account");
+    RegCloseKey(key);
+    Expect(PendingDataDirectory().empty(), "custom shell ignores the official pending migration");
     write(legacy / "WebView2" / "cache", "browser");
     write(legacy / "shell-items" / "bin.lnk", "shortcut");
     Expect(start() && error.empty() && GetUserDataRootPath() == (program / "Data").u8string(),
@@ -78,6 +95,8 @@ void DataDirectoryRegression(const fs::path& root, LocalSettingsFileStore& files
     write(fresh / "ui-preferences.json", "first user");
     Expect(start() && GetUserDataRootPath() == fresh.u8string(), "the first user retains the default profile");
     const auto account = GetAccountRootPath();
+    Expect(account == (legacy / "Account").u8string() && contains(official / "Data" / "dock-preferences.json", "original")
+           && !fs::exists(official / "Pending"), "custom account and settings are independent of the official profile");
     const auto custom = root / "custom";
     write(custom / "Account" / "keep.txt", "unrelated");
     Expect(choose(custom).empty() && start() && GetAccountRootPath() == account &&
@@ -192,7 +211,10 @@ void Run(const fs::path& root) {
     Expect(std::filesystem::is_directory(std::filesystem::u8path(wallpaperRoot)),
            "wallpaper storage root is created independently of clock preferences");
     // A library from an earlier version in the per-user folder moves over once, whole.
-    const auto legacy = appData / "Lume" / "Wallpapers";
+    const auto legacy = appData / "LumeCustom" / "Wallpapers";
+    const auto official = appData / "Lume" / "Wallpapers";
+    std::filesystem::create_directories(official);
+    Expect(files.Write((official / "library.json").u8string(), "original"), "seed official wallpaper library");
     std::filesystem::create_directories(legacy / "media");
     Expect(files.Write((legacy / "library.json").u8string(), "{\"items\":[]}") &&
            files.Write((legacy / "media" / "a.apk").u8string(), "media"), "prepare an old library");
@@ -211,10 +233,12 @@ void Run(const fs::path& root) {
     Expect(GetWallpaperRootPathFor(blocked.wstring()) == legacy.u8string(),
            "unwritable program folder falls back to the per-user folder");
     DataDirectoryRegression(root, files, isolated);
+    Expect(files.Read((official / "library.json").u8string(), media) && media == "original",
+           "official wallpaper library was never migrated");
     isolated.ResetChoice();
     const auto profile = root / "profile";
     std::filesystem::create_directories(profile);
-    Expect(files.Write((profile / "Lume").u8string(), "occupied"), "prepare blocked preferences directory");
+    Expect(files.Write((profile / "LumeCustom").u8string(), "occupied"), "prepare blocked preferences directory");
     Expect(SetEnvironmentVariableW(L"LOCALAPPDATA", profile.c_str()) != FALSE, "use the isolated blocked profile");
     std::string error;
     const auto newProgram = root / "new-program";
